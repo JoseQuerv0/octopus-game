@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dumbo Deep Sea</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+html,body{
+  margin:0;
+  padding:0;
+  background:#061a2b;
+  overflow:hidden;
+}
+canvas{display:block}
+#ui{
+  position:fixed;
+  top:12px;
+  left:12px;
+  color:rgba(220,240,255,0.85);
+  font-family:system-ui,sans-serif;
+  font-size:14px;
+}
+#overlay{
+  position:fixed;
+  inset:0;
+  display:none;
+  align-items:center;
+  justify-content:center;
+  flex-direction:column;
+  background:rgba(0,0,0,0.85);
+  color:#e6f6ff;
+  font-family:system-ui,sans-serif;
+  text-align:center;
+  z-index:10;
+}
+#overlay h2{font-size:32px;margin-bottom:12px}
+#overlay p{opacity:0.8}
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="ui"></div>
+<div id="overlay">
+  <h2>You sank into the dark</h2>
+  <p>Press Start / Enter to respawn</p>
+</div>
+
+<script>
+// ================= CANVAS =================
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+function resize(){ canvas.width=innerWidth; canvas.height=innerHeight }
+addEventListener("resize", resize); resize();
+
+// ================= AUDIO =================
+let audioCtx, padGain, bassGain;
+function initAudio(){
+  audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  function drone(freq){
+    const o=audioCtx.createOscillator();
+    const g=audioCtx.createGain();
+    o.type="sine"; o.frequency.value=freq;
+    g.gain.value=0.0001;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); return g;
+  }
+  padGain=drone(55); drone(83); bassGain=drone(28);
+  function breathe(){
+    const t=audioCtx.currentTime;
+    const d=Math.min(1,dumbo.y/SEAFLOOR_Y);
+    padGain.gain.linearRampToValueAtTime(0.03+d*0.15,t+4);
+    bassGain.gain.linearRampToValueAtTime(0.02+d*0.12,t+4);
+    setTimeout(breathe,4000);
+  }
+  breathe();
+}
+addEventListener("click",()=>{ if(!audioCtx) initAudio(); },{once:true});
+
+function playInkFart(){
+  if(!audioCtx) return;
+  const o=audioCtx.createOscillator();
+  const g=audioCtx.createGain();
+  o.type="square";
+  o.frequency.setValueAtTime(320,audioCtx.currentTime);
+  o.frequency.exponentialRampToValueAtTime(90,audioCtx.currentTime+0.18);
+  g.gain.setValueAtTime(0.12,audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+0.2);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime+0.22);
+}
+
+// ================= CONSTANTS =================
+const SEAFLOOR_Y = 3200;
+
+// ================= WORLD =================
+const world={x:0,y:0};
+
+// ================= INPUT =================
+const input={x:0,y:0,swim:false,ink:false,start:false};
+addEventListener("keydown",e=>{
+  if(["ArrowUp","w"].includes(e.key)) input.y=-1;
+  if(["ArrowDown","s"].includes(e.key)) input.y=1;
+  if(["ArrowLeft","a"].includes(e.key)) input.x=-1;
+  if(["ArrowRight","d"].includes(e.key)) input.x=1;
+  if(e.code==="Space") input.ink=true;
+  if(e.key==="Shift") input.swim=true;
+  if(e.key==="Enter") input.start=true;
+});
+addEventListener("keyup",e=>{
+  if(["ArrowUp","ArrowDown","w","s"].includes(e.key)) input.y=0;
+  if(["ArrowLeft","ArrowRight","a","d"].includes(e.key)) input.x=0;
+});
+
+// ================= GAMEPAD =================
+function readGamepad(){
+  const g=navigator.getGamepads()[0];
+  if(!g) return;
+  input.x=Math.abs(g.axes[0])>0.1?g.axes[0]:input.x*0.9;
+  input.y=Math.abs(g.axes[1])>0.1?g.axes[1]:input.y*0.9;
+  if(g.buttons[0].pressed) input.ink=true;
+  if(g.buttons[1].pressed) input.swim=true;
+  if(g.buttons[9]?.pressed) input.start=true;
+}
+  // ================= TOUCH CONTROLS =================
+let touchStart = null;
+
+canvas.addEventListener("touchstart", e => {
+  e.preventDefault();
+
+  // one finger: movement
+  if (e.touches.length === 1) {
+    const t = e.touches[0];
+    touchStart = {
+      x: t.clientX,
+      y: t.clientY,
+      time: Date.now()
+    };
+  }
+
+  // two fingers: swim boost
+  if (e.touches.length === 2) {
+    input.swim = true;
+  }
+}, { passive: false });
+
+canvas.addEventListener("touchmove", e => {
+  e.preventDefault();
+  if (!touchStart || e.touches.length !== 1) return;
+
+  const t = e.touches[0];
+  const dx = t.clientX - touchStart.x;
+  const dy = t.clientY - touchStart.y;
+
+  input.x = dx / 80;
+  input.y = dy / 80;
+}, { passive: false });
+
+canvas.addEventListener("touchend", e => {
+  e.preventDefault();
+
+  // quick tap = ink
+  if (touchStart && Date.now() - touchStart.time < 200) {
+    input.ink = true;
+  }
+
+  touchStart = null;
+  input.x = 0;
+  input.y = 0;
+}, { passive: false });
+
+
+// ================= DUMBO =================
+const dumbo={x:0,y:0,vx:0,vy:0,angle:0,health:100,swimCooldown:0,inkCooldown:0,pulse:0};
+let dead=false;
+  // ================= TOUCH RESTART =================
+canvas.addEventListener("touchend", () => {
+  if (dead) {
+    input.start = true;
+  }
+});
+let deepRuinsSpawned=false;
+
+// ================= FOOD =================
+let food=[];
+for(let i=0;i<25;i++) food.push({x:Math.random()*2000-1000,y:Math.random()*1000,glow:Math.random()*Math.PI*2});
+
+// ================= PLANKTON =================
+let plankton=[];
+for(let i=0;i<350;i++) plankton.push({x:Math.random()*6000-3000,y:Math.random()*6000,r:Math.random()*1.4+0.4,drift:Math.random()*0.12+0.03});
+
+// ================= INK =================
+let inkClouds=[];
+
+// ================= SILHOUETTES =================
+let silhouettes=[];
+function spawnSilhouette(type="arc"){
+  silhouettes.push({
+    x:Math.random()*8000-4000,
+    y:Math.random()*6000+1000,
+    scale:Math.random()*2+2,
+    type,
+    drift:(type==="ruin"?0:(Math.random()*0.04+0.01)*(Math.random()<0.5?-1:1)),
+    life:Infinity
+  });
+}
+function spawnDeepRuin(){
+  silhouettes.push({
+    x:dumbo.x+Math.random()*8000-4000,
+    y:2800+Math.random()*2000,
+    scale:Math.random()*4+4,
+    type:"ruin",
+    drift:0,
+    life:Infinity
+  });
+}
+for(let i=0;i<4;i++) spawnSilhouette();
+for(let i=0;i<3;i++) spawnSilhouette("ruin");
+
+// ================= PREDATORS =================
+let predators=[];
+function spawn(type){
+  predators.push({
+    type,
+    x:Math.random()*2000-1000,
+    y:Math.random()*2000,
+    vx:0,vy:0,
+    state:"idle",
+    confused:0,
+    light:0
+  });
+}
+["angler","eel","squid","gulper"].forEach(spawn);
+
+// ================= UPDATE =================
+function update(){
+  readGamepad();
+
+  if(dead){
+    if(input.start){
+      dumbo.x=0; dumbo.y=0; dumbo.vx=0; dumbo.vy=0;
+      dumbo.health=100; dead=false; deepRuinsSpawned=false;
+      document.getElementById("overlay").style.display="none";
+      input.start=false;
+    }
+    return;
+  }
+
+  dumbo.health=Math.max(0,dumbo.health-0.01);
+  if(dumbo.health<=0){
+    dead=true;
+    document.getElementById("overlay").style.display="flex";
+    return;
+  }
+
+  dumbo.vx+=input.x*0.08;
+  dumbo.vy+=input.y*0.08;
+
+  dumbo.swimCooldown=Math.max(0,dumbo.swimCooldown-1);
+  if(input.swim && dumbo.swimCooldown===0){
+    dumbo.vx+=Math.cos(dumbo.angle)*2.6;
+    dumbo.vy+=Math.sin(dumbo.angle)*2.6;
+    dumbo.swimCooldown=45; dumbo.pulse=1;
+  }
+  input.swim=false;
+
+  dumbo.vx*=0.96; dumbo.vy*=0.96;
+  dumbo.x+=dumbo.vx; dumbo.y+=dumbo.vy;
+  if(dumbo.y>SEAFLOOR_Y){ dumbo.y=SEAFLOOR_Y; dumbo.vy*=-0.2; }
+
+  world.x=dumbo.x; world.y=dumbo.y;
+  if(Math.hypot(dumbo.vx,dumbo.vy)>0.01) dumbo.angle=Math.atan2(dumbo.vy,dumbo.vx);
+  dumbo.pulse*=0.9;
+
+  dumbo.inkCooldown=Math.max(0,dumbo.inkCooldown-1);
+  if(input.ink && dumbo.inkCooldown===0){
+    inkClouds.push({x:dumbo.x,y:dumbo.y,r:20,life:1});
+    playInkFart();
+    dumbo.inkCooldown=180;
+  }
+  input.ink=false;
+
+  inkClouds.forEach(i=>{i.r+=1.5;i.life-=0.01});
+  inkClouds=inkClouds.filter(i=>i.life>0);
+
+  food.forEach((f,i)=>{
+    f.glow+=0.05;
+    if(Math.hypot(dumbo.x-f.x,dumbo.y-f.y)<20){
+      dumbo.health=Math.min(100,dumbo.health+20);
+      food.splice(i,1);
+    }
+    if(Math.abs(f.y-dumbo.y)>1500||Math.abs(f.x-dumbo.x)>1500){
+      f.y=dumbo.y+Math.random()*800-400;
+      f.x=dumbo.x+Math.random()*800-400;
+    }
+  });
+
+  if(food.length<25 && Math.random()<0.02){
+    food.push({x:dumbo.x+Math.random()*2000-1000,y:dumbo.y+Math.random()*1200-600,glow:Math.random()*Math.PI*2});
+  }
+
+  predators.forEach(p=>{
+    const d=Math.hypot(dumbo.x-p.x,dumbo.y-p.y);
+    inkClouds.forEach(i=>{
+      if(Math.hypot(p.x-i.x,p.y-i.y)<i.r){
+        p.state="confused"; p.confused=180; p.light=0;
+      }
+    });
+    if(p.state==="confused"){
+      p.confused--;
+      p.vx+=(Math.random()-0.5)*0.1;
+      p.vy+=(Math.random()-0.5)*0.1;
+      if(p.confused<=0) p.state="idle";
+    }else if(d<300){
+      p.state="hunt";
+      if(p.type==="angler") p.light=Math.min(1,p.light+0.02);
+      const f=p.type==="eel"?0.0018:0.0007;
+      p.vx+=(dumbo.x-p.x)*f;
+      p.vy+=(dumbo.y-p.y)*f;
+      if(d<80) dumbo.health-=0.15;
+    }
+    p.vx*=0.96; p.vy*=0.96;
+    p.x+=p.vx; p.y+=p.vy;
+    if(Math.abs(p.y-dumbo.y)>1800||Math.abs(p.x-dumbo.x)>1800){
+      p.y=dumbo.y+Math.random()*1200-600;
+      p.x=dumbo.x+Math.random()*1200-600;
+    }
+  });
+
+  silhouettes.forEach(s=>{
+    s.x+=s.drift;
+    if(Math.abs(s.y-dumbo.y)>3000||Math.abs(s.x-dumbo.x)>4000){
+      s.y=dumbo.y+1200+Math.random()*2000;
+      s.x=dumbo.x+Math.random()*6000-3000;
+    }
+  });
+
+  if(dumbo.y>2600 && !deepRuinsSpawned){
+    for(let i=0;i<6;i++) spawnDeepRuin();
+    deepRuinsSpawned=true;
+  }
+
+  let zone="Sunless";
+  if(dumbo.y>1200) zone="Abyssal";
+  if(dumbo.y>2600) zone="Hadopelagic";
+  document.getElementById("ui").textContent=`Health ${"▮".repeat(Math.ceil(dumbo.health/20))} | ${Math.floor(dumbo.y)}m ${zone}`;
+}
+
+// ================= DRAW =================
+function draw(){
+  const depth=Math.min(1,dumbo.y/SEAFLOOR_Y);
+  ctx.fillStyle=`rgb(${10+20*(1-depth)},${30+30*(1-depth)},${70+50*(1-depth)})`;
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  if(depth>0.15){
+    ctx.strokeStyle=`rgba(120,220,255,${0.15+depth*0.3})`;
+    ctx.shadowColor="rgba(120,220,255,0.5)";
+    ctx.shadowBlur=40;
+    ctx.lineWidth=26;
+    silhouettes.forEach(s=>{
+      const sx=canvas.width/2+(s.x-world.x*0.2);
+      const sy=canvas.height/2+(s.y-world.y*0.2);
+      ctx.save(); ctx.translate(sx,sy); ctx.scale(s.scale,s.scale);
+      ctx.beginPath();
+      if(s.type==="arc") ctx.arc(0,0,120,Math.PI*0.1,Math.PI*0.9);
+      else if(s.type==="ruin") ctx.rect(-40,-160,80,160);
+      else{
+        ctx.moveTo(-80,0);
+        ctx.quadraticCurveTo(0,-120,80,0);
+      }
+      ctx.stroke(); ctx.restore();
+    });
+  }
+
+  ctx.shadowBlur=0;
+  ctx.fillStyle="rgba(200,220,255,0.15)";
+  plankton.forEach(p=>{
+    const sx=canvas.width/2+(p.x-world.x*0.9);
+    const sy=canvas.height/2+(p.y-world.y*0.9);
+    p.y+=p.drift;
+    ctx.beginPath();
+    ctx.arc(sx,sy,p.r,0,Math.PI*2);
+    ctx.fill();
+  });
+
+  ctx.globalCompositeOperation="lighter";
+  food.forEach(f=>{
+    const sx=canvas.width/2+(f.x-world.x);
+    const sy=canvas.height/2+(f.y-world.y);
+    const r=80+Math.sin(f.glow)*10;
+    const g=ctx.createRadialGradient(sx,sy,0,sx,sy,r);
+    g.addColorStop(0,"rgba(140,220,255,0.7)");
+    g.addColorStop(1,"rgba(140,220,255,0)");
+    ctx.fillStyle=g;
+    ctx.beginPath();
+    ctx.arc(sx,sy,r,0,Math.PI*2);
+    ctx.fill();
+  });
+  ctx.globalCompositeOperation="source-over";
+
+  predators.forEach(p=>{
+    const sx=canvas.width/2+(p.x-world.x);
+    const sy=canvas.height/2+(p.y-world.y);
+    ctx.fillStyle="#050505";
+    ctx.beginPath();
+    if(p.type==="eel") ctx.ellipse(sx,sy,50,10,0,0,Math.PI*2);
+    else if(p.type==="squid") ctx.ellipse(sx,sy,26,22,0,0,Math.PI*2);
+    else if(p.type==="gulper") ctx.ellipse(sx,sy,60,12,0,0,Math.PI*2);
+    else{
+      ctx.ellipse(sx,sy,32,14,0,0,Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle="rgba(120,200,255,0.6)";
+      ctx.beginPath();
+      ctx.arc(sx+22,sy-6,4+p.light*4,0,Math.PI*2);
+    }
+    ctx.fill();
+  });
+
+  ctx.fillStyle="rgba(10,10,20,0.4)";
+  inkClouds.forEach(i=>{
+    const sx=canvas.width/2+(i.x-world.x);
+    const sy=canvas.height/2+(i.y-world.y);
+    ctx.beginPath();
+    ctx.arc(sx,sy,i.r,0,Math.PI*2);
+    ctx.fill();
+  });
+
+  const floorY=canvas.height/2+(SEAFLOOR_Y-world.y);
+  if(floorY<canvas.height){
+    ctx.fillStyle="rgba(30,25,20,0.9)";
+    ctx.beginPath();
+    ctx.moveTo(0,floorY);
+    for(let x=0;x<=canvas.width;x+=60)
+      ctx.lineTo(x,floorY+Math.sin(x*0.02)*20);
+    ctx.lineTo(canvas.width,canvas.height);
+    ctx.lineTo(0,canvas.height);
+    ctx.closePath(); ctx.fill();
+  }
+
+  ctx.save();
+  ctx.translate(canvas.width/2,canvas.height/2);
+  ctx.rotate(dumbo.angle);
+
+  const breathe=Math.sin(Date.now()*0.002)*0.6;
+  const squash=1+dumbo.pulse*0.25;
+  const hue=310-50*depth;
+
+  const grad=ctx.createRadialGradient(6,-14,6,6,0,52);
+  grad.addColorStop(0,"rgba(255,255,255,0.35)");
+  grad.addColorStop(0.4,`hsl(${hue},70%,70%)`);
+  grad.addColorStop(1,`hsl(${hue},70%,48%)`);
+
+  ctx.fillStyle=grad;
+  ctx.beginPath();
+  ctx.ellipse(0,-2+breathe,30*squash,32/squash,0,0,Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle=`hsla(${hue},80%,70%,0.75)`;
+  ctx.beginPath();
+  ctx.ellipse(-18,-24,13,18,-0.4,0,Math.PI*2);
+  ctx.ellipse(16,-25,12,17,0.35,0,Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle=`hsl(${hue},70%,52%)`;
+  for(let i=-3;i<=3;i++){
+    const wobble=Math.sin(Date.now()*0.003+i)*1.5;
+    ctx.beginPath();
+    ctx.ellipse(i*7,28+wobble,6,10,0,0,Math.PI*2);
+    ctx.fill();
+  }
+
+  const eyeOX=Math.cos(dumbo.angle)*1.2;
+  const eyeOY=Math.sin(dumbo.angle)*1.2;
+  ctx.fillStyle="#111";
+  ctx.beginPath();
+  ctx.ellipse(-5+eyeOX,2+eyeOY,3.4,4.4,0,0,Math.PI*2);
+  ctx.ellipse(5+eyeOX,2+eyeOY,3.4,4.4,0,0,Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle="rgba(255,255,255,0.6)";
+  ctx.beginPath();
+  ctx.arc(-4+eyeOX,1+eyeOY,1,0,Math.PI*2);
+  ctx.arc(6+eyeOX,1+eyeOY,1,0,Math.PI*2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// ================= LOOP =================
+function loop(){
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+
+</body>
+</html>
